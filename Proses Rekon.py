@@ -17,7 +17,7 @@ def clean_dapur_folder(folder_path):
 root_dir = os.getcwd()
 dapur_dir = os.path.join(root_dir, "Dapur")
 acc_file = "Acc.xls"
-export_pattern = "data_export*.xlsx"
+export_patterns = ["data_export*.xlsx", "data.xlsx", "data*.xlsx"]
 dapur_required_files = ["__init__.py", "1_AccCleaner.py", "2_CompareAccVsCtx.py"]
 
 missing_items = []
@@ -25,9 +25,20 @@ missing_items = []
 if not os.path.exists(os.path.join(root_dir, acc_file)):
     missing_items.append(acc_file)
 
-export_files = glob.glob(os.path.join(root_dir, export_pattern))
+export_files = []
+matched_pattern = None
+for pattern in export_patterns:
+    matched = sorted(
+        f for f in glob.glob(os.path.join(root_dir, pattern))
+        if os.path.isfile(f)
+    )
+    if matched:
+        export_files = matched
+        matched_pattern = pattern
+        break
+
 if not export_files:
-    missing_items.append(export_pattern)
+    missing_items.append(" / ".join(export_patterns))
 
 if not os.path.isdir(dapur_dir):
     missing_items.append("Folder: Dapur")
@@ -49,6 +60,8 @@ try:
     shutil.copy(os.path.join(root_dir, acc_file), dapur_dir)
 
     target_export_file = export_files[0]
+    if matched_pattern != export_patterns[0]:
+        print(f"--> File {export_patterns[0]} tidak ditemukan, menggunakan fallback {os.path.basename(target_export_file)}")
     print(f"--> Menyalin {os.path.basename(target_export_file)} ke Dapur")
     shutil.copy(target_export_file, dapur_dir)
 
