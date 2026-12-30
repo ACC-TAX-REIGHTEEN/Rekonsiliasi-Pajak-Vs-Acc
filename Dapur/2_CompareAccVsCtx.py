@@ -1,28 +1,31 @@
 import configparser
-import glob
+import fnmatch
 import os
 import warnings
 import pandas as pd
 
 
 def read_excel_adaptive(file_path, preferred_engine=None, **kwargs):
+    engines = []
     if preferred_engine:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            return pd.read_excel(file_path, engine=preferred_engine, **kwargs), preferred_engine
+        engines.append(preferred_engine)
+    for eng in ("calamine", "openpyxl"):
+        if eng not in engines:
+            engines.append(eng)
 
-    try:
-        df = pd.read_excel(file_path, engine="calamine", **kwargs)
-        return df, "calamine"
-    except ImportError:
-        pass
-    except Exception as e:
-        print(f"--> Calamine gagal ({e}), beralih ke openpyxl...")
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        df = pd.read_excel(file_path, engine="openpyxl", **kwargs)
-        return df, "openpyxl"
+    last_error = None
+    for eng in engines:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return pd.read_excel(file_path, engine=eng, **kwargs), eng
+        except ImportError as e:
+            last_error = e
+            continue
+        except Exception as e:
+            last_error = e
+            print(f"--> Engine {eng} gagal untuk {file_path} ({e}), mencoba engine lain...")
+    raise last_error
 
 
 def is_first_column_empty(df):
@@ -35,20 +38,38 @@ def is_first_column_empty(df):
     return is_header_empty and is_values_empty
 
 
+def has_iso_datetime_values(series):
+    sample = series.dropna().astype(str).str.strip()
+    sample = sample[sample != ""]
+    if sample.empty:
+        return False
+    iso_pattern = r"^\d{4}-\d{2}-\d{2}(?:$|[T\s]\d{2}:\d{2}:\d{2})"
+    return bool(sample.str.match(iso_pattern).any())
+
+
+def strip_tz_if_any(parsed):
+    if pd.api.types.is_datetime64_any_dtype(parsed):
+        if getattr(parsed.dt, "tz", None) is not None:
+            parsed = parsed.dt.tz_localize(None)
+        return parsed.astype("datetime64[ns]")
+    cleaned_tz = parsed.map(
+        lambda x: x.replace(tzinfo=None) if hasattr(x, "tzinfo") and x.tzinfo is not None else x
+    )
+    return pd.to_datetime(cleaned_tz, errors="coerce").astype("datetime64[ns]")
+
+
 def parse_tanggal_faktur(series, is_old_format):
     if pd.api.types.is_datetime64_any_dtype(series):
         parsed = pd.to_datetime(series, errors="coerce")
-        if getattr(parsed.dt, "tz", None) is not None:
-            parsed = parsed.dt.tz_localize(None)
-        return parsed
+        return strip_tz_if_any(parsed)
 
     cleaned = series.map(lambda x: x.strip() if isinstance(x, str) else x)
     valid_mask = cleaned.notna() & cleaned.astype(str).str.strip().ne("")
 
     if is_old_format:
-        formats = ["%Y-%m-%dT%H:%M:%S", "ISO8601", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"]
+        formats = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "ISO8601", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"]
     else:
-        formats = ["%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%dT%H:%M:%S", "ISO8601", "%Y-%m-%d"]
+        formats = ["%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "ISO8601", "%Y-%m-%d"]
 
     result = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
     for fmt in formats:
@@ -57,10 +78,8 @@ def parse_tanggal_faktur(series, is_old_format):
             break
         try:
             parsed = pd.to_datetime(cleaned.loc[pending_mask], format=fmt, errors="coerce")
-            if getattr(parsed.dt, "tz", None) is not None:
-                parsed = parsed.dt.tz_localize(None)
-            result.loc[pending_mask] = parsed
-        except ValueError:
+            result.loc[pending_mask] = strip_tz_if_any(parsed)
+        except (ValueError, TypeError):
             continue
 
     pending_mask = valid_mask & result.isna()
@@ -72,19 +91,47 @@ def parse_tanggal_faktur(series, is_old_format):
                 dayfirst=not is_old_format,
                 errors="coerce"
             )
-            if getattr(parsed.dt, "tz", None) is not None:
-                parsed = parsed.dt.tz_localize(None)
-            result.loc[pending_mask] = parsed
+            result.loc[pending_mask] = strip_tz_if_any(parsed)
 
     return result
 
 
-def find_export_file(patterns):
+def find_export_files(patterns):
+    excluded_names = {"acc.xls", "acc_temp.xlsx", "komparasi acc vs ctx.xlsx"}
+    all_files = sorted(
+        f for f in os.listdir(".")
+        if os.path.isfile(f)
+        and not f.startswith("~$")
+        and f.lower() not in excluded_names
+    )
+    found = []
+    seen = set()
     for pattern in patterns:
-        matched = sorted(f for f in glob.glob(pattern) if os.path.isfile(f))
-        if matched:
-            return matched[0], pattern
-    return None, None
+        pat_lower = pattern.lower()
+        for f in all_files:
+            if fnmatch.fnmatch(f.lower(), pat_lower):
+                norm_path = os.path.normcase(os.path.abspath(f))
+                if norm_path not in seen:
+                    seen.add(norm_path)
+                    found.append(f)
+    return found
+
+
+def normalize_columns(df, canonical_col_map):
+    new_cols = []
+    used_in_file = set()
+    for col in df.columns:
+        clean_col = str(col).strip()
+        key = clean_col.lower()
+        if key not in canonical_col_map:
+            canonical_col_map[key] = clean_col
+        candidate = canonical_col_map[key]
+        if candidate in used_in_file:
+            candidate = clean_col
+        used_in_file.add(candidate)
+        new_cols.append(candidate)
+    df.columns = new_cols
+    return df
 
 
 def safe_fillna_empty(df):
@@ -121,53 +168,84 @@ def main():
         print(f"--> File {config_file} tidak ditemukan. Menggunakan default gap = 0.0")
 
     file_acc = "Acc_temp.xlsx"
-    export_patterns = ["data_export*.xlsx", "data.xlsx", "data*.xlsx"]
+    export_patterns = [
+        "data_export*.xlsx",
+        "data_export.xlsx",
+        "data.xlsx",
+        "data*.xlsx"
+    ]
 
     if not os.path.exists(file_acc):
         print(f"--> File {file_acc} tidak ditemukan.")
         return
 
-    file_export_path, matched_pattern = find_export_file(export_patterns)
-    if not file_export_path:
-        print("--> File data_export*.xlsx, data.xlsx, atau data*.xlsx tidak ditemukan.")
+    export_files = find_export_files(export_patterns)
+    if not export_files:
+        print("--> File data_export*.xlsx, data_export.xlsx, data.xlsx, atau data*.xlsx tidak ditemukan.")
         return
 
-    if matched_pattern != export_patterns[0]:
-        print(f"--> File {export_patterns[0]} tidak ditemukan, menggunakan fallback: {file_export_path}")
-
-    print(f"--> Membaca file: {file_acc} dan {file_export_path}")
+    print(f"--> Ditemukan {len(export_files)} file export: {', '.join(export_files)}")
+    print(f"--> Membaca file acuan: {file_acc}")
 
     try:
         df_acc, active_engine = read_excel_adaptive(file_acc)
         print(f"--> Engine aktif: {active_engine}")
-        df_exp, _ = read_excel_adaptive(file_export_path, preferred_engine=active_engine)
     except Exception as e:
-        print(f"--> Gagal membaca file: {e}")
+        print(f"--> Gagal membaca {file_acc}: {e}")
         return
 
     required_exp_cols = ["Tanggal Faktur Pajak", "Referensi", "PPN", "Status Faktur"]
-    missing_exp_cols = [col for col in required_exp_cols if col not in df_exp.columns]
-    if missing_exp_cols:
-        print(f"--> Kolom wajib tidak ditemukan di {file_export_path}: {', '.join(missing_exp_cols)}")
+    canonical_col_map = {col.lower(): col for col in required_exp_cols}
+    exp_dfs = []
+
+    for file_export_path in export_files:
+        print(f"--> Membaca file export: {file_export_path}")
+        try:
+            df_part, _ = read_excel_adaptive(file_export_path, preferred_engine=active_engine)
+        except Exception as e:
+            print(f"--> Gagal membaca {file_export_path}: {e}")
+            continue
+
+        col_a_empty = is_first_column_empty(df_part)
+        if col_a_empty:
+            df_part = df_part.iloc[:, 1:].copy()
+
+        df_part = normalize_columns(df_part, canonical_col_map)
+
+        missing_exp_cols = [col for col in required_exp_cols if col not in df_part.columns]
+        if missing_exp_cols:
+            print(f"--> Melewati {file_export_path}, kolom wajib tidak ditemukan: {', '.join(missing_exp_cols)}")
+            continue
+
+        is_iso_date = has_iso_datetime_values(df_part["Tanggal Faktur Pajak"])
+        is_old_format = col_a_empty or is_iso_date
+
+        if col_a_empty and is_old_format:
+            print(f"--> [{file_export_path}] Format terdeteksi: data lama (kolom A kosong, tanggal ISO)")
+        elif is_old_format:
+            print(f"--> [{file_export_path}] Format terdeteksi: data lama (tanggal ISO)")
+        else:
+            print(f"--> [{file_export_path}] Format terdeteksi: data baru (kolom A terisi, tanggal DD/MM/YYYY)")
+
+        df_part["Referensi"] = df_part["Referensi"].fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+        df_part["Tanggal Faktur Pajak"] = parse_tanggal_faktur(df_part["Tanggal Faktur Pajak"], is_old_format)
+        df_part["PPN"] = pd.to_numeric(df_part["PPN"], errors="coerce").fillna(0)
+
+        exp_dfs.append(df_part)
+
+    if not exp_dfs:
+        print("--> Tidak ada file export valid yang dapat diproses.")
         return
 
-    is_old_format = is_first_column_empty(df_exp)
-    if is_old_format:
-        print("--> Format terdeteksi: data lama (kolom A kosong, tanggal ISO)")
-    else:
-        print("--> Format terdeteksi: data baru (kolom A terisi, tanggal DD/MM/YYYY)")
+    df_exp = pd.concat(exp_dfs, ignore_index=True)
+    print(f"--> Total baris gabungan data export: {len(df_exp)} dari {len(exp_dfs)} file")
 
-    print("--> Membersihkan format Referensi dan Tanggal...")
+    print("--> Membersihkan format Referensi dan Tanggal Acc_temp...")
 
-    df_acc["No. Referensi"] = df_acc["No. Referensi"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-    df_exp["Referensi"] = df_exp["Referensi"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-
+    df_acc["No. Referensi"] = df_acc["No. Referensi"].fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
     df_acc["Tanggal"] = pd.to_datetime(df_acc["Tanggal"], dayfirst=True, errors="coerce")
     df_acc["Tgl. Pajak"] = pd.to_datetime(df_acc["Tgl. Pajak"], dayfirst=True, errors="coerce")
-    df_exp["Tanggal Faktur Pajak"] = parse_tanggal_faktur(df_exp["Tanggal Faktur Pajak"], is_old_format)
-
     df_acc["Jumlah Pajak"] = pd.to_numeric(df_acc["Jumlah Pajak"], errors="coerce").fillna(0)
-    df_exp["PPN"] = pd.to_numeric(df_exp["PPN"], errors="coerce").fillna(0)
 
     total_pajak_acc = df_acc["Jumlah Pajak"].sum()
     total_ppn_exp = df_exp["PPN"].sum()
